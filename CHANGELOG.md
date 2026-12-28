@@ -4,6 +4,21 @@ All notable changes to this project are documented here. The format follows a
 simple version-per-release list; this project is pre-1.0 and versioned by
 capability, not by compatibility guarantees.
 
+## 0.3.0
+
+- Support DSH 0.4.0-rc.1 and later 0.4.x releases. Child sessions are now created
+  through the `sessionData` service: `sessionData.create` →
+  `sessions.prepare(data, { mode: 'create' })` → `data.flush()` → `enter` →
+  `announce`.
+- Remove the direct `sessionPersistence` dependency and write-handle ownership.
+  Failed or cancelled openings and plugin unload now detach and close the
+  caller-owned writable data; a retained session stays open across turns and is
+  closed when the plugin unloads.
+- Update the test fakes to the DSH 0.4 session lifecycle and add coverage for
+  failure cleanup, cancellation before retention, unload, and backfill cleanup
+  (65 tests).
+- DSH 0.2.x and 0.3.x are no longer supported.
+
 ## 0.2.5
 
 - Add `labelPrefix` (default `'pi · '`): every newly projected child session's

@@ -42,8 +42,8 @@ The plugin itself only does two things:
    as NDJSON incrementally, keep only the stderr tail for diagnostics, escalate SIGTERM →
    SIGKILL on cancellation, and take the final answer from Pi's last non-empty assistant
    message;
-2. **project the run live** — create a real DSH child session (`sessions.prepare` +
-   `sessionPersistence.create` + `enter`/`announce`) and append its opening events plus the
+2. **project the run live** — create a real DSH child session (`sessionData.create` +
+   `sessions.prepare` + `data.flush` + `enter`/`announce`) and append its opening events plus the
    parent's `subagent/catalog` row *before* spawning the child, then stream one event per
    Pi record: `step/start`…`step/end` per model call, `assistant/message` with
    reasoning/text/tool-call blocks, `tool/call` + `tool/result` for every tool execution,
@@ -51,13 +51,13 @@ The plugin itself only does two things:
    child stays open so a later call can append another turn, until the plugin unloads).
 
 It imports no `@deepseek-ai/*` package and has no runtime dependencies — only `node:`
-built-ins. DSH injects the `tools`, `sessions`, and `sessionPersistence` services. Every
+built-ins. DSH injects the `tools`, `sessions`, and `sessionData` services. Every
 projection step is best-effort: if a service is missing or an append is rejected, the
 plugin logs one warning and still returns Pi's answer.
 
 ## Requirements
 
-- **Node.js** `^22.19.0 || >=24.0.0` and **DSH** `>= 0.2.2-rc.1`.
+- **Node.js** `^22.19.0 || >=24.0.0` and **DSH** `>= 0.4.0-rc.1 < 0.5.0`.
 - **Pi CLI** installed and usable as `pi` (or via `PI_BIN`).
 - **A `pi-dev` wrapper** — the bundled `bin/pi-dev` (see below), or any executable named
   through the `command` config field (default `~/.dsh/bin/pi-dev`).
@@ -275,10 +275,11 @@ Every delegation also produces a real DSH child session (phase 2: live, streamed
 projection). The child is created in the calling agent's session *first*, then Pi is
 started, and each JSON record is projected as it arrives:
 
-1. `sessions.prepare(childId, { meta })` with the child's `cwd`, `parentSession`, `origin:
-   'subagent'`, and `delegationDepth` (the parent's depth + 1), then
-   `sessionPersistence.create(session.header, { inheritedEventCount: 0 })`, the
-   pre-publication suffix, `enter`, and `announce` — the same order `dsh-agent-loop` uses;
+1. `sessionData.create(childId, { cwd, parentSession, origin: 'subagent', delegationDepth })`
+   with the parent's depth + 1, then `sessions.prepare(data, { mode: 'create' })`,
+   `await data.flush()`, `enter`, and `announce` — the same order `dsh-agent-loop` uses. The
+   plugin owns the writable data, so an opening failure or cancellation detaches and closes
+   it before the delegation continues;
 2. the child's opening events, still before the process exists: `turn/start` (DSH turn 1),
    `subagent/descriptor` (version 3, `mode: 'one-shot'`, `provider: 'pi'`, the label), and
    the task text as `user/message`; the parent's `subagent/catalog` row (version 0) follows
@@ -298,8 +299,9 @@ started, and each JSON record is projected as it arrives:
      step never closes with an unresolved call;
    - `agent_end`/`agent_settled` just mark the run's abort flag; the `turn/end` with the real
      reason (`completed`, `aborted`, or `error`) is appended once the child exits;
-4. both sessions are flushed; the child is then kept live (not detached, handle open) so a
-   later call can append the next turn, and it is released when the plugin unloads.
+4. both sessions are flushed; the child is then kept live (not detached, its writable
+   `SessionData` still open) so a later call can append the next turn, and the data is
+   closed when the plugin unloads.
 
 The order is not cosmetic: the durable log is relationship-checked when it is restored. A
 `step/end` is rejected while an advertised `tool/call` has no `tool/result`, a `turn/end` is
@@ -331,9 +333,9 @@ Because the log is durable, this survives a DSH restart.
   short timeout); a wrapper whose help does not mention `--mode` is run in **text mode**:
   the projection gets the task text, one assistant message holding the whole stdout, and the
   end state, still with real timestamps. A run is never attempted twice;
-- if `sessions`/`sessionPersistence` is missing, or `prepare`/`create`/the opening appends
-  are rejected, the plugin logs one `warn` and returns the result with an empty
-  `childSessionId`;
+- if `sessions`/`sessionData` is missing, or `sessionData.create`/`prepare`/`flush`/the
+  opening appends are rejected, the plugin logs one `warn` and returns the result with an
+  empty `childSessionId`;
 - if an append is rejected mid-run, the plugin logs one `warn`, stops projecting further
   content, and still appends the structural closers (`step/end`, `turn/end`) so the stored
   log is not left with an open bracket;
@@ -354,8 +356,9 @@ continues that delegation:
 - Pi is started with `--session-id <id> --session-dir <sessionDir>`, so Pi's own conversation
   (files read, decisions, tool history) is still there — the task usually gets cheaper and
   does not re-read the project;
-- the child session is retained after each run (flushed, but not detached or closed) until a
-  later turn or plugin unload, where `ctx.effect` releases the handles;
+- the child session is retained after each run (flushed, but not detached and its writable
+  data not closed) until a later turn or plugin unload, where `ctx.effect` detaches it and
+  closes the data;
 - a session is only continuable inside the host process that opened it. After a DSH restart
   the plugin returns a clear error: `session <id> is not continuable in this host process;
   omit session to start a new one`;
@@ -450,12 +453,12 @@ Old catalog rows cannot be deleted, so they stay as-is next to the backfilled on
 git clone <repo> && cd dsh-pi-subagent
 node --check lib/index.js
 bash -n bin/pi-dev
-node --test test/            # 50 unit tests, all green, no network and no model call
+node --test test/            # 65 unit tests, all green, no network and no model call
 node test/real-pi.mjs        # opt-in: one real pi-dev run, costs a model call
 ```
 
 - `test/tool.test.js` mounts the plugin on a fake `ctx` (`tools.register`, `sessions`,
-  `sessionPersistence`, `logger`) and runs real child processes: `test/fake-pi-dev.mjs` is
+  `sessionData`, `logger`) and runs real child processes: `test/fake-pi-dev.mjs` is
   copied into the scratch root as the configured `command` and reads its
   `FIXTURE`/`RECORD` directives from the brief, so every test controls the child's stdout,
   stderr, exit code, and timing while the plugin's argv, brief, and child-session events are

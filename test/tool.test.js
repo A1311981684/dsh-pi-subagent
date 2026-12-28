@@ -10,9 +10,9 @@
  * `--mode`, which is how the JSON/text probe is exercised.
  *
  * DSH is never loaded: the fake `ctx` below records what the plugin asks of
- * `tools`, `sessions`, and `sessionPersistence`, and the assertions check the
- * payloads against the 0.2.2-rc.1 event shapes by hand (no `@deepseek-ai/*`
- * import, exactly like the plugin).
+ * `tools`, `sessions`, and `sessionData`, and the assertions check the payloads
+ * against the 0.4.0-rc.1 event shapes by hand (no `@deepseek-ai/*` import,
+ * exactly like the plugin).
  *
  * `HOME` is redirected at module scope, *before* the plugin is imported, so the
  * HOME-derived defaults (`$HOME/.dsh/bin/pi-dev`, `$HOME/.dsh/pi-logs`) point
@@ -46,17 +46,23 @@ let root = '';
 
 let sequence = 0;
 
+/** Build one fake session header. */
+function fakeHeader(id, meta = {}) {
+  return { version: 4, id, createdAt: 1_760_000_000_000, isSeeded: false, ...meta };
+}
+
 /** One fake DSH session: an id, a header, and the appended events in order. */
-function fakeSession(id, meta, log, owner, appendError) {
+function fakeSession(headerOrId, meta, log, owner, appendError) {
+  const header = typeof headerOrId === 'string'
+    ? fakeHeader(headerOrId, meta)
+    : headerOrId;
   const events = [];
-  const header = { version: 4, id, createdAt: 1_760_000_000_000, isSeeded: false, ...meta };
   return {
-    id,
+    id: header.id,
     header,
     events,
     snapshotEvents() {
-      // The constructor boundary marker a real Session holds before publication.
-      return [{ type: 'session/end-seed', data: {}, seq: 0 }];
+      return structuredClone(events);
     },
     append(type, data, opts) {
       log.push(`append:${owner}:${type}`);
@@ -71,12 +77,59 @@ function fakeSession(id, meta, log, owner, appendError) {
   };
 }
 
+/** The injected sessionData service: `create` returns caller-owned writable data. */
+class FakeSessionData {
+  constructor(options = {}) {
+    this.log = options.log ?? [];
+    this.createError = options.createError;
+    this.onCreate = options.onCreate;
+    this.flushError = options.flushError;
+    this.onFlush = options.onFlush;
+    this.closeError = options.closeError;
+    this.created = [];
+    this.flushed = [];
+    this.closed = [];
+  }
+
+  async create(id, meta) {
+    this.log.push('sessionData:create');
+    if (this.createError !== undefined) throw this.createError;
+    if (this.onCreate !== undefined) await this.onCreate(id, meta);
+    const header = fakeHeader(id, meta);
+    const log = this.log;
+    const flushed = this.flushed;
+    const closed = this.closed;
+    const service = this;
+    const data = {
+      header,
+      snapshotEvents() {
+        return [];
+      },
+      async flush() {
+        log.push('data:flush');
+        if (service.onFlush !== undefined) await service.onFlush(id, data);
+        if (service.flushError !== undefined) throw service.flushError;
+        flushed.push(id);
+      },
+      async close() {
+        log.push('data:close');
+        if (service.closeError !== undefined) throw service.closeError;
+        closed.push(id);
+      },
+    };
+    this.created.push({ id, meta, header, data });
+    return data;
+  }
+}
+
 /** The injected session store, recording every call in the shared order log. */
 class FakeSessions {
   constructor(options = {}) {
     this.log = options.log ?? [];
     this.prepareError = options.prepareError;
     this.enterError = options.enterError;
+    this.announceError = options.announceError;
+    this.detachError = options.detachError;
     this.appendError = options.appendError;
     this.flushes = [];
     this.prepared = [];
@@ -85,11 +138,17 @@ class FakeSessions {
     this.detached = [];
   }
 
-  prepare(id, options) {
+  prepare(data, options) {
     this.log.push('sessions:prepare');
     if (this.prepareError !== undefined) throw this.prepareError;
-    const session = fakeSession(id, options?.meta, this.log, 'child', this.appendError);
-    this.prepared.push({ id, options, session });
+    if (typeof data === 'string' || data === null || typeof data !== 'object' || data.header === null || typeof data.header !== 'object' || typeof data.header.id !== 'string') {
+      throw new TypeError('sessions.prepare expects writable SessionData, not a string id');
+    }
+    if (options?.mode !== 'create') {
+      throw new TypeError("sessions.prepare requires { mode: 'create' } for a new session");
+    }
+    const session = fakeSession(data.header, undefined, this.log, 'child', this.appendError);
+    this.prepared.push({ id: data.header.id, data, options, session });
     return session;
   }
 
@@ -99,12 +158,14 @@ class FakeSessions {
     this.entered.push(session);
     return () => {
       this.log.push('sessions:detach');
+      if (this.detachError !== undefined) throw this.detachError;
       this.detached.push(session);
     };
   }
 
   announce(session) {
     this.log.push('sessions:announce');
+    if (this.announceError !== undefined) throw this.announceError;
     this.announced.push(session);
   }
 
@@ -115,57 +176,19 @@ class FakeSessions {
   }
 }
 
-/** The injected persistence service: `create` hands back an appendable handle. */
-class FakePersistence {
-  constructor(options = {}) {
-    this.log = options.log ?? [];
-    this.createError = options.createError;
-    this.created = [];
-    this.appended = [];
-    this.closed = [];
-  }
-
-  async create(header, options) {
-    this.log.push('persistence:create');
-    if (this.createError !== undefined) throw this.createError;
-    this.created.push({ header, options });
-    const log = this.log;
-    const appended = this.appended;
-    const closed = this.closed;
-    return {
-      id: header.id,
-      header,
-      inheritedEventCount: 0,
-      access: 'write',
-      async append(events) {
-        log.push('persistence:append');
-        appended.push(events.map((event) => structuredClone(event)));
-      },
-      async flush() {},
-      async read() {
-        return { eventState: 'detached', events: [] };
-      },
-      async close() {
-        log.push('persistence:close');
-        closed.push(header.id);
-      },
-    };
-  }
-}
-
 /**
  * Mount the plugin on a fake context.
- * @param options - `config` overrides, `noSessions`/`noPersistence` to omit a
- *   service, and `sessionsOptions`/`persistenceOptions` for the fakes.
+ * @param options - `config` overrides, `noSessions`/`noSessionData` to omit a
+ *   service, and `sessionsOptions`/`sessionDataOptions` for the fakes.
  */
 function mount(options = {}) {
   const log = [];
   const sessions = options.noSessions === true
     ? null
     : new FakeSessions({ log, ...(options.sessionsOptions ?? {}) });
-  const persistence = options.noPersistence === true
+  const sessionData = options.noSessionData === true
     ? null
-    : new FakePersistence({ log, ...(options.persistenceOptions ?? {}) });
+    : new FakeSessionData({ log, ...(options.sessionDataOptions ?? {}) });
   const warned = [];
   const registered = [];
   const disposers = [];
@@ -181,11 +204,11 @@ function mount(options = {}) {
       disposers.push(callback());
     },
     ...(sessions === null ? {} : { sessions }),
-    ...(persistence === null ? {} : { sessionPersistence: persistence }),
+    ...(sessionData === null ? {} : { sessionData }),
   };
   apply(ctx, { command: FAKE_PI, logDir: join(root, 'logs'), ...(options.config ?? {}) });
   assert.equal(registered.length, 1, 'apply must register exactly one tool');
-  return { definition: registered[0], ctx, sessions, persistence, warned, log, disposers };
+  return { definition: registered[0], ctx, sessions, sessionData, warned, log, disposers };
 }
 
 /** The parent session the fake agent drives. */
@@ -328,7 +351,7 @@ after(async () => {
 
 test('导出契约：name 与 inject', () => {
   assert.equal(name, 'subagent-pi');
-  assert.deepEqual(inject, ['tools', 'sessions', 'sessionPersistence']);
+  assert.deepEqual(inject, ['tools', 'sessions', 'sessionData']);
 });
 
 test('工具注册：名字、面向模型的描述、参数与输出声明', () => {
@@ -403,7 +426,7 @@ test('projection=false：不探测、不传 --mode、不碰 sessions，结果照
   const parent = fakeParent();
   const mounted = mount({
     noSessions: true,
-    noPersistence: true,
+    noSessionData: true,
     config: { projection: false, model: 'deepseek-flash', thinking: 'low', tools: 'read,bash', approve: true, args: ['--extra', '1'] },
   });
 
@@ -467,17 +490,18 @@ test('完成的运行：会话先建后跑，事件序列、flush 顺序、返�
 
   const value = await runTool(mounted, parent, { prompt });
   const [{ id, options, session }] = mounted.sessions.prepared;
+  const [created] = mounted.sessionData.created;
 
-  // prepare: the child's durable identity, parent lineage, and depth.
-  assert.deepEqual(options.meta, {
+  // sessionData.create: the child's durable identity, parent lineage, and depth.
+  assert.equal(mounted.sessionData.created.length, 1);
+  assert.deepEqual(created.meta, {
     cwd: root,
     parentSession: 'parent-1',
     origin: 'subagent',
     delegationDepth: 3,
   });
-  assert.equal(mounted.persistence.created.length, 1);
-  assert.deepEqual(mounted.persistence.created[0].options, { inheritedEventCount: 0 });
-  assert.equal(mounted.persistence.created[0].header, session.header);
+  assert.deepEqual(options, { mode: 'create' });
+  assert.equal(created.header, session.header);
   assert.equal(value.childSessionId, id);
 
   // Event sequence: the turn opens, the descriptor sits inside it, the prompt
@@ -498,24 +522,26 @@ test('完成的运行：会话先建后跑，事件序列、flush 顺序、返�
     'turn/end',
   ]);
 
-  // Order around the projection: create → persist the pre-publication marker
-  // → enter → announce → append. The opening events and the parent catalog row
-  // exist before the child process starts; flush/detach/close come last.
-  assert.equal(mounted.persistence.appended.length, 1, 'the constructor marker must be persisted first');
-  assert.deepEqual(mounted.persistence.appended[0].map((event) => event.type), ['session/end-seed']);
+  // Order around the projection: sessionData.create → prepare(data, mode=create)
+  // → data.flush → enter → announce → append. The opening events and the parent
+  // catalog row exist before the child process starts; session flush comes last
+  // and data.flush is never called after entering the store.
   const position = (entry) => mounted.log.indexOf(entry);
-  assert.ok(position('persistence:create') < position('persistence:append'));
-  assert.ok(position('persistence:append') < position('sessions:enter'));
-  assert.ok(position('persistence:create') < position('sessions:enter'));
+  assert.ok(position('sessionData:create') < position('sessions:prepare'));
+  assert.ok(position('sessions:prepare') < position('data:flush'));
+  assert.ok(position('data:flush') < position('sessions:enter'));
   assert.ok(position('sessions:enter') < position('sessions:announce'));
   assert.ok(position('sessions:announce') < position('append:child:turn/start'));
+  assert.ok(position('append:child:turn/start') < position('append:child:subagent/descriptor'));
+  assert.ok(position('append:child:subagent/descriptor') < position('append:child:user/message'));
   assert.ok(position('append:child:user/message') < position('append:parent:subagent/catalog'));
   assert.ok(position('append:parent:subagent/catalog') < position('append:child:step/start'));
   assert.ok(position('append:child:turn/end') < position(`sessions:flush:${id}`));
   assert.ok(position(`sessions:flush:${id}`) < position('sessions:flush:parent-1'));
+  assert.equal(mounted.log.filter((entry) => entry === 'data:flush').length, 1, 'data.flush must not run after enter');
   // Retained for reuse: no detach and no close after the run, only a flush.
   assert.equal(mounted.sessions.detached.length, 0, 'the projected child stays live so a later call can continue it');
-  assert.deepEqual(mounted.persistence.closed, []);
+  assert.deepEqual(mounted.sessionData.closed, []);
 
   // Model-facing text: answer first, then the session, the continuation hint,
   // and the log pointer.
@@ -920,22 +946,29 @@ test('降级：sessions.prepare 抛错 → 派活结果照常返回，只 warn �
 
   const value = await runTool(mounted, parent, { prompt: briefWith('任务', fixturePath, recorded) });
   assert.equal(value.stopReason, 'completed');
-  assert.equal(value.output, '改完了：lib/index.js');
   assert.equal(value.childSessionId, '');
+  assert.equal(mounted.sessionData.created.length, 1);
+  assert.deepEqual(mounted.sessionData.closed, [mounted.sessionData.created[0].id]);
+  assert.equal(mounted.log.includes('data:flush'), false, 'prepare failure must not flush or enter');
+  assert.equal(mounted.sessions.entered.length, 0);
+  assert.equal(mounted.sessions.detached.length, 0);
+  assert.ok(mounted.log.indexOf('sessionData:create') < mounted.log.indexOf('sessions:prepare'));
+  assert.ok(mounted.log.indexOf('sessions:prepare') < mounted.log.indexOf('data:close'));
   assert.equal(mounted.warned.length, 1);
   assert.match(mounted.warned[0], /session projection failed; the delegation result is unaffected: store is closed/);
+  assert.equal(value.output, '改完了：lib/index.js');
 });
 
-test('降级：sessionPersistence 缺失 → 结果照常，不建子会话', async () => {
+test('降级：sessionData 缺失 → 结果照常，不建子会话', async () => {
   const fixturePath = await writeFixture({ stdout: ndjson(structuredRecords()) });
   const recorded = recordPath();
   const parent = fakeParent();
-  const mounted = mount({ noPersistence: true });
+  const mounted = mount({ noSessionData: true });
 
   const value = await runTool(mounted, parent, { prompt: briefWith('任务', fixturePath, recorded) });
   assert.equal(value.output, '改完了：lib/index.js');
   assert.equal(value.childSessionId, '');
-  assert.match(mounted.warned[0], /sessionPersistence service is unavailable/);
+  assert.match(mounted.warned[0], /sessionData service is unavailable/);
 });
 
 test('降级：运行中 append 被拒 → 只 warn，结构仍收尾，结果照常', async () => {
@@ -971,7 +1004,177 @@ test('降级：运行中 append 被拒 → 只 warn，结构仍收尾，结果�
     'turn/end',
   ]);
   assert.equal(mounted.sessions.detached.length, 0);
-  assert.deepEqual(mounted.persistence.closed, []);
+  assert.deepEqual(mounted.sessionData.closed, []);
+});
+
+test('失败清理：data.flush 抛错 → 关闭数据、不进入也不保留，派活结果照常', async () => {
+  const fixturePath = await writeFixture({ stdout: ndjson(structuredRecords()) });
+  const recorded = recordPath();
+  const mounted = mount({ sessionDataOptions: { flushError: new Error('flush refused') } });
+
+  const value = await runTool(mounted, fakeParent(), { prompt: briefWith('任务', fixturePath, recorded) });
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(value.childSessionId, '');
+  assert.equal(mounted.sessions.prepared.length, 1);
+  assert.equal(mounted.sessionData.created.length, 1);
+  assert.deepEqual(mounted.sessionData.closed, [mounted.sessionData.created[0].id]);
+  assert.equal(mounted.sessions.entered.length, 0);
+  assert.equal(mounted.sessions.announced.length, 0);
+  assert.equal(mounted.sessions.detached.length, 0);
+  const position = (entry) => mounted.log.indexOf(entry);
+  assert.ok(position('sessionData:create') < position('sessions:prepare'));
+  assert.ok(position('sessions:prepare') < position('data:flush'));
+  assert.ok(position('data:flush') < position('data:close'));
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1);
+  assert.ok(mounted.warned.some((line) => /flush refused/.test(line)));
+  assert.equal(value.output, '改完了：lib/index.js');
+});
+
+test('失败清理：sessions.enter 抛错 → 关闭数据、不公告不保留', async () => {
+  const fixturePath = await writeFixture({ stdout: ndjson(structuredRecords()) });
+  const recorded = recordPath();
+  const mounted = mount({ sessionsOptions: { enterError: new Error('enter refused') } });
+
+  const value = await runTool(mounted, fakeParent(), { prompt: briefWith('任务', fixturePath, recorded) });
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(value.childSessionId, '');
+  assert.equal(mounted.sessionData.created.length, 1);
+  assert.deepEqual(mounted.sessionData.closed, [mounted.sessionData.created[0].id]);
+  assert.equal(mounted.sessions.entered.length, 0);
+  assert.equal(mounted.sessions.announced.length, 0);
+  assert.equal(mounted.sessions.detached.length, 0);
+  const position = (entry) => mounted.log.indexOf(entry);
+  assert.ok(position('data:flush') < position('sessions:enter'));
+  assert.ok(position('sessions:enter') < position('data:close'));
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1);
+  assert.ok(mounted.warned.some((line) => /enter refused/.test(line)));
+  assert.equal(value.output, '改完了：lib/index.js');
+});
+
+test('失败清理：sessions.announce 抛错 → detach 并关闭数据、不保留', async () => {
+  const fixturePath = await writeFixture({ stdout: ndjson(structuredRecords()) });
+  const recorded = recordPath();
+  const mounted = mount({ sessionsOptions: { announceError: new Error('announce refused') } });
+
+  const value = await runTool(mounted, fakeParent(), { prompt: briefWith('任务', fixturePath, recorded) });
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(value.childSessionId, '');
+  const id = mounted.sessionData.created[0].id;
+  assert.equal(mounted.sessions.entered.length, 1);
+  assert.equal(mounted.sessions.announced.length, 0);
+  assert.deepEqual(mounted.sessions.detached.map((session) => session.id), [id]);
+  assert.deepEqual(mounted.sessionData.closed, [id]);
+  const position = (entry) => mounted.log.indexOf(entry);
+  assert.ok(position('sessions:enter') < position('sessions:announce'));
+  assert.ok(position('sessions:announce') < position('sessions:detach'));
+  assert.ok(position('sessions:detach') < position('data:close'));
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1);
+  assert.ok(mounted.warned.some((line) => /announce refused/.test(line)));
+  assert.equal(value.output, '改完了：lib/index.js');
+});
+
+test('失败清理：appendOpening 中途抛错 → 不追加 catalog、detach 并关闭数据、不保留', async () => {
+  const fixturePath = await writeFixture({ stdout: ndjson(structuredRecords()) });
+  const recorded = recordPath();
+  const parent = fakeParent();
+  const mounted = mount({
+    sessionsOptions: { appendError: { type: 'subagent/descriptor', error: new Error('opening rejected') } },
+  });
+
+  const value = await runTool(mounted, parent, { prompt: briefWith('任务', fixturePath, recorded) });
+  const session = mounted.sessions.prepared[0].session;
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(value.childSessionId, '');
+  assert.deepEqual(session.events.map((event) => event.type), ['turn/start']);
+  assert.equal(parent.events.some((event) => event.type === 'subagent/catalog'), false);
+  assert.equal(mounted.log.includes('append:parent:subagent/catalog'), false);
+  assert.deepEqual(mounted.sessions.detached.map((entry) => entry.id), [session.id]);
+  assert.deepEqual(mounted.sessionData.closed, [session.id]);
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1);
+  const position = (entry) => mounted.log.indexOf(entry);
+  assert.ok(position('append:child:turn/start') < position('append:child:subagent/descriptor'));
+  assert.ok(position('append:child:subagent/descriptor') < position('sessions:detach'));
+  assert.ok(position('sessions:detach') < position('data:close'));
+  assert.ok(mounted.warned.some((line) => /opening rejected/.test(line)));
+
+  await mounted.disposers[0]();
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1, 'a failed open must not retain an entry');
+  assert.equal(value.output, '改完了：lib/index.js');
+});
+
+test('保留前取消：data.flush 期间取消 → 关闭数据、不进入不保留', async () => {
+  const fixturePath = await writeFixture({ stdout: ndjson(structuredRecords()) });
+  const recorded = recordPath();
+  let flushStarted;
+  const reachedFlush = new Promise((resolve) => { flushStarted = resolve; });
+  let releaseFlush;
+  const flushGate = new Promise((resolve) => { releaseFlush = resolve; });
+  const mounted = mount({
+    sessionDataOptions: {
+      onFlush: async () => {
+        flushStarted();
+        await flushGate;
+      },
+    },
+  });
+  const controller = new AbortController();
+  const running = runTool(mounted, fakeParent(), { prompt: briefWith('取消', fixturePath, recorded) }, {
+    signal: controller.signal,
+  });
+
+  await reachedFlush;
+  controller.abort(new Error('caller cancelled before retention'));
+  releaseFlush();
+  const value = await running;
+
+  assert.equal(value.stopReason, 'aborted');
+  assert.equal(value.childSessionId, '');
+  assert.equal(mounted.sessions.prepared.length, 1);
+  assert.equal(mounted.sessions.entered.length, 0);
+  assert.equal(mounted.sessions.detached.length, 0);
+  assert.deepEqual(mounted.sessionData.closed, [mounted.sessionData.created[0].id]);
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1);
+  assert.ok(mounted.log.indexOf('data:flush') < mounted.log.indexOf('data:close'));
+  assert.ok(mounted.warned.some((line) => /caller cancelled before retention/.test(line)));
+
+  await mounted.disposers[0]();
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1, 'no retained entry to close again');
+});
+
+test('保留前卸载：data.flush 期间插件卸载 → 关闭数据、不进入不保留', async () => {
+  const fixturePath = await writeFixture({ stdout: ndjson(structuredRecords()) });
+  const recorded = recordPath();
+  let flushStarted;
+  const reachedFlush = new Promise((resolve) => { flushStarted = resolve; });
+  let releaseFlush;
+  const flushGate = new Promise((resolve) => { releaseFlush = resolve; });
+  const mounted = mount({
+    sessionDataOptions: {
+      onFlush: async () => {
+        flushStarted();
+        await flushGate;
+      },
+    },
+  });
+  const running = runTool(mounted, fakeParent(), { prompt: briefWith('卸载', fixturePath, recorded) });
+
+  await reachedFlush;
+  const unloading = mounted.disposers[0]();
+  releaseFlush();
+  const [value] = await Promise.all([running, unloading]);
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(value.childSessionId, '');
+  assert.equal(mounted.sessions.entered.length, 0);
+  assert.equal(mounted.sessions.detached.length, 0);
+  assert.deepEqual(mounted.sessionData.closed, [mounted.sessionData.created[0].id]);
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1);
+  assert.ok(mounted.warned.some((line) => /the plugin unloaded/.test(line)));
+  assert.equal(value.output, '改完了：lib/index.js');
 });
 
 test('超长行：丢弃单行并 warn，后续记录照常投影', async () => {
@@ -1027,7 +1230,7 @@ test('默认值：command 指向 $HOME/.dsh/bin/pi-dev，logDir 是 $HOME/.dsh/p
     logger: { warn: () => {} },
     tools: { register(definition) { registered.push(definition); } },
     sessions: new FakeSessions({}),
-    sessionPersistence: new FakePersistence({}),
+    sessionData: new FakeSessionData({}),
   };
   apply(ctx, {});
   assert.equal(registered.length, 1);
@@ -1206,7 +1409,8 @@ test('复用：传 session → 同一个子会话追加 turn 2，不重复 descr
   assert.equal(second.childSessionId, first.childSessionId);
   assert.equal(second.session, first.session);
   assert.equal(mounted.sessions.prepared.length, 1, 'a continuation must not prepare another child session');
-  assert.equal(mounted.persistence.created.length, 1, 'a continuation must not create another log');
+  assert.equal(mounted.sessionData.created.length, 1, 'a continuation must not create another log');
+  assert.equal(mounted.log.filter((entry) => entry === 'data:flush').length, 1, 'a continuation must not flush writable data again');
 
   const session = mounted.sessions.prepared[0].session;
   const types = session.events.map((event) => event.type);
@@ -1246,7 +1450,7 @@ test('复用：传 session → 同一个子会话追加 turn 2，不重复 descr
 
   // Both runs flushed child and parent, and neither released the child.
   assert.equal(mounted.sessions.flushes.length, 4);
-  assert.deepEqual(mounted.persistence.closed, []);
+  assert.deepEqual(mounted.sessionData.closed, []);
   assert.equal(mounted.sessions.detached.length, 0);
 
   const secondLog = await readFile(second.logPath, 'utf8');
@@ -1290,7 +1494,7 @@ test('复用并发：同一 session 正在跑时再次调用直接报错', async
   assert.equal(value.stopReason, 'aborted');
 });
 
-test('卸载：ctx.effect 释放保留的 handle，之后该 session 不再可续', async () => {
+test('卸载：ctx.effect 释放保留的 sessionData，之后该 session 不再可续', async () => {
   const fixturePath = await writeFixture({ stdout: ndjson(structuredRecords()) });
   const recorded = recordPath();
   const mounted = mount();
@@ -1304,12 +1508,60 @@ test('卸载：ctx.effect 释放保留的 handle，之后该 session 不再可�
   await mounted.disposers[0]();
 
   assert.deepEqual(mounted.sessions.detached.map((entry) => entry.id), [session.id]);
-  assert.deepEqual(mounted.persistence.closed, [session.id]);
+  assert.deepEqual(mounted.sessionData.closed, [session.id]);
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1);
   assert.ok(mounted.log.indexOf(`sessions:flush:${session.id}`) < mounted.log.indexOf('sessions:detach'));
-  assert.ok(mounted.log.indexOf('sessions:detach') < mounted.log.indexOf('persistence:close'));
+  assert.ok(mounted.log.indexOf('sessions:detach') < mounted.log.indexOf('data:close'));
 
   await assert.rejects(
     () => runTool(mounted, parent, { prompt: '再来', session: value.session }),
     /is not continuable in this host process/,
   );
+});
+
+test('续跑后卸载：保留会话继续一次期间不关闭，卸载时只关闭一次', async () => {
+  const firstFixture = await writeFixture({ stdout: ndjson(structuredRecords({ text: '第一轮' })) });
+  const secondFixture = await writeFixture({ stdout: ndjson(structuredRecords({ text: '第二轮' })) });
+  const firstRecord = recordPath();
+  const secondRecord = recordPath();
+  const mounted = mount();
+  const parent = fakeParent();
+
+  const first = await runTool(mounted, parent, { prompt: briefWith('第一轮', firstFixture, firstRecord) });
+  const second = await runTool(mounted, parent, {
+    prompt: briefWith('第二轮', secondFixture, secondRecord),
+    session: first.session,
+  });
+
+  assert.equal(second.childSessionId, first.childSessionId);
+  assert.equal(mounted.sessionData.created.length, 1, 'continuation reuses the retained data');
+  assert.equal(mounted.log.filter((entry) => entry === 'data:flush').length, 1, 'entering is the only data.flush');
+  assert.deepEqual(mounted.sessionData.closed, []);
+  assert.equal(mounted.sessions.detached.length, 0);
+
+  await mounted.disposers[0]();
+
+  const session = mounted.sessions.prepared[0].session;
+  assert.deepEqual(mounted.sessions.detached.map((entry) => entry.id), [session.id]);
+  assert.deepEqual(mounted.sessionData.closed, [session.id]);
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1);
+  const flushAt = mounted.log.lastIndexOf(`sessions:flush:${session.id}`);
+  const detachAt = mounted.log.indexOf('sessions:detach');
+  const closeAt = mounted.log.indexOf('data:close');
+  assert.ok(flushAt < detachAt);
+  assert.ok(detachAt < closeAt);
+});
+
+test('关闭失败：卸载时 data.close 抛错 → 只 warn，卸载不抛出', async () => {
+  const fixturePath = await writeFixture({ stdout: ndjson(structuredRecords()) });
+  const recorded = recordPath();
+  const mounted = mount({ sessionDataOptions: { closeError: new Error('close refused') } });
+  const parent = fakeParent();
+
+  await runTool(mounted, parent, { prompt: briefWith('关闭失败', fixturePath, recorded) });
+  await assert.doesNotReject(() => mounted.disposers[0]());
+
+  assert.equal(mounted.sessions.detached.length, 1);
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1);
+  assert.ok(mounted.warned.some((line) => /could not close the child session data: close refused/.test(line)));
 });

@@ -33,20 +33,20 @@
 1. **跑这次派活**：校验参数，把任务说明写进临时目录，直接起 `pi-dev`（用 `node:child_process`，
    不依赖子进程服务），stdout 按行增量解析、stderr 只留尾部做诊断，取消时先 SIGTERM、
    宽限期后 SIGKILL，最终回答取 Pi 最后一条非空助手消息；
-2. **边跑边投影**：先创建一个真实的 DSH 子会话（`sessions.prepare` +
-   `sessionPersistence.create` + `enter`/`announce`），在起进程之前追加开场事件和父会话的
+2. **边跑边投影**：先创建一个真实的 DSH 子会话（`sessionData.create` +
+   `sessions.prepare` + `data.flush` + `enter`/`announce`），在起进程之前追加开场事件和父会话的
    `subagent/catalog` 目录行；然后每收到一条 Pi 记录就追加对应事件：一次模型调用一对
    `step/start`…`step/end`、`assistant/message`（思考/文本/工具调用块）、每次工具执行一对
    `tool/call` + `tool/result`，最后 `turn/end` 写真实结束原因；收尾 flush 两个会话（保留的
    子会话不 detach、不关句柄，留给下一次复用，插件卸载时统一释放）。
 
 插件不 import 任何 `@deepseek-ai/*` 包，也没有运行时依赖，只用 `node:` 内置模块。
-`tools`、`sessions`、`sessionPersistence` 由 DSH 注入。投影每一步都是尽力而为：服务缺失或
+`tools`、`sessions`、`sessionData` 由 DSH 注入。投影每一步都是尽力而为：服务缺失或
 追加被拒时只记一条 warn，派活结果照常返回。
 
 ## 要求
 
-- **Node.js** `^22.19.0 || >=24.0.0`，**DSH** `>= 0.2.2-rc.1`。
+- **Node.js** `^22.19.0 || >=24.0.0`，**DSH** `>= 0.4.0-rc.1 < 0.5.0`。
 - 本机装了 **Pi CLI**，能当 `pi` 用（或通过 `PI_BIN` 指定）。
 - 有一个 **`pi-dev` 封装**：可以用下面自带的 `bin/pi-dev`，也可以用任意可执行文件；
   默认找 `~/.dsh/bin/pi-dev`，放别处就配 `command`。
@@ -250,10 +250,10 @@ dsh plugin --profile web add file:/path/to/dsh-pi-subagent
 每次派活除了返回结果，还会在 DSH 里生成一个真实的子会话（投影第 2 期：边跑边投影）。
 **先建子会话、再起进程**，然后来一条 JSON 记录投影一条：
 
-1. `sessions.prepare(childId, { meta })`，meta 带子会话的 `cwd`、`parentSession`、
-   `origin: 'subagent'`、`delegationDepth`（父的 + 1），然后
-   `sessionPersistence.create(session.header, { inheritedEventCount: 0 })`、写掉发布前的
-   seed 尾巴、`enter`、`announce`——和 `dsh-agent-loop` 里一样的顺序；
+1. `sessionData.create(childId, { cwd, parentSession, origin: 'subagent', delegationDepth })`，
+   深度取父的 + 1，然后 `sessions.prepare(data, { mode: 'create' })`、`await data.flush()`、
+   `enter`、`announce`——和 `dsh-agent-loop` 里一样的顺序。可写数据归插件所有，开场失败或
+   被取消时先 detach 并关闭它，再继续派活；
 2. 进程还不存在时先追加开场事件：`turn/start`（DSH 的第 1 个 turn）、`subagent/descriptor`
    （第 3 版，`mode: 'one-shot'`，`provider: 'pi'`，带 label）、任务原文 `user/message`；
    紧接着追加父会话的 `subagent/catalog` 目录行（第 0 版），于是 Pi 刚开工目录里就有这一行；
@@ -268,8 +268,8 @@ dsh plugin --profile web add file:/path/to/dsh-pi-subagent
      带着未结算的调用关闭；
    - `agent_end`/`agent_settled` 只记下的中止标志；真正的 `turn/end`（`completed` / `aborted` /
      `error`）在子进程退出后统一追加；
-4. 最后 flush 两个会话；子会话保留为 live（不 detach、写句柄不关），下一次调用可以直接追加
-   新 turn，插件卸载时统一释放。
+4. 最后 flush 两个会话；子会话保留为 live（不 detach、可写 `SessionData` 仍开着），下一次
+   调用可以直接追加新 turn，插件卸载时统一关闭数据。
 
 这个顺序不是好看：持久化日志回读时会逐条校验关系。`step/end` 时若还有已登记未结算的
 `tool/call` 会被拒；`turn/end` 时若还有打开的 step 会被拒；`tool/call` 的参数串必须和
@@ -298,8 +298,8 @@ cache/reasoning 计数）、真实的耗时与时间戳、运行结束状态。�
   父会话的 `subagent/catalog`；
 - Pi 用 `--session-id <id> --session-dir <sessionDir>` 起进程，Pi 自己的对话（读过的文件、
   做过的决定、工具历史）都还在，一般更省 token，也不用重读项目；
-- 子会话在每次 run 结束后保留（flush 但不 detach、不 close），直到下一次续跑或插件卸载时由
-  `ctx.effect` 释放；
+- 子会话在每次 run 结束后保留（flush 但不 detach、不关闭可写数据），直到下一次续跑或插件
+  卸载时由 `ctx.effect` detach 并关闭数据；
 - 只有在本进程里开过的会话能续。DSH 重启后插件会返回清楚的错误：
   `session <id> is not continuable in this host process; omit session to start a new one`；
 - 同一个 session 同一时间只能跑一个任务；并发调用会报
@@ -312,8 +312,8 @@ Pi 自己的会话文件会堆在 `sessionDir` 下；它们不是 DSH 日志，�
 - 起进程前先跑一次 `pi-dev --help`（stdin 忽略、短超时）探测 `--mode`；帮助里没提这个参数的
   封装按**文本模式**跑：投影只有任务原文、一条装下整段 stdout 的助手消息和结束状态，时间戳
   仍然是真实的。同一项任务不会被跑两遍；
-- `sessions`/`sessionPersistence` 缺失，或者 `prepare`/`create`/开场追加被拒：记一条 `warn`，
-  结果照常返回，`childSessionId` 为空；
+- `sessions`/`sessionData` 缺失，或者 `sessionData.create`/`prepare`/`flush`/开场追加被拒：
+  记一条 `warn`，结果照常返回，`childSessionId` 为空；
 - 运行中某次追加被拒：记一条 `warn`，后续内容不再投影，但仍会补上结构性收尾
   （`step/end`、`turn/end`），不至于在日志里留下没收的括号；
 - 要了 JSON 模式、封装却还是打了纯文本：整段 stdout 当唯一一条助手消息，投影仍会记录任务
@@ -391,11 +391,11 @@ profile patch（`~/.dsh/profiles/web/cordis.patch.yml`），重载 DSH，调用�
 git clone <repo> && cd dsh-pi-subagent
 node --check lib/index.js
 bash -n bin/pi-dev
-node --test test/            # 50 个单元测试，全绿，不联网、不花模型调用
+node --test test/            # 65 个单元测试，全绿，不联网、不花模型调用
 node test/real-pi.mjs        # 手动跑：一次真 pi-dev，会花一次模型调用
 ```
 
-- `test/tool.test.js` 用假 `ctx`（`tools.register`、`sessions`、`sessionPersistence`、
+- `test/tool.test.js` 用假 `ctx`（`tools.register`、`sessions`、`sessionData`、
   `logger`）挂插件，跑真的子进程：`test/fake-pi-dev.mjs` 被复制到临时根目录当 `command`，
   从任务说明里读 `FIXTURE`/`RECORD` 指令，于是每个用例都能控制子进程的 stdout、stderr、
   退出码和时长，同时逐字断言插件拼的 argv、写的 brief、追加的子会话事件。覆盖：工具注册与

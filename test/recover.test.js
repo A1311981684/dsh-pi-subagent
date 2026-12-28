@@ -2,7 +2,7 @@
  * Unit tests for the opt-in legacy backfill tool (`pi_recover_legacy`).
  *
  * DSH is not loaded: the fake `ctx` below records what the plugin asks of
- * `tools`, `sessions`, and `sessionPersistence`, and the fake parent session
+ * `tools`, `sessions`, and `sessionData`, and the fake parent session
  * serves `snapshotEvents()` the way a real one would by exposing its own
  * catalog rows. Legacy logs live in a scratch directory passed as `logDir`, so
  * the real `~/.dsh` is never read or written.
@@ -30,21 +30,27 @@ const JSONL_ANSWER = '一期完整回答\n补回来的第二行';
 let logDir = '';
 let sequence = 0;
 
-/** One fake session: id, header, and appended events in order. */
-function makeSession(id, meta, log) {
+/** Build one fake session header. */
+function fakeHeader(id, meta = {}) {
   sequence += 1;
+  return { version: 4, id, createdAt: 1_760_000_000_000 + sequence, isSeeded: false, ...meta };
+}
+
+/** One fake session: id, header, and appended events in order. */
+function makeSession(headerOrId, meta, log) {
+  const header = typeof headerOrId === 'string'
+    ? fakeHeader(headerOrId, meta)
+    : headerOrId;
   const events = [];
-  const header = { version: 4, id, createdAt: 1_760_000_000_000 + sequence, isSeeded: false, ...meta };
   return {
-    id,
+    id: header.id,
     header,
     events,
     snapshotEvents() {
-      // The pre-publication boundary marker plus everything appended so far.
-      return [{ type: 'session/end-seed', data: {}, seq: 0 }, ...structuredClone(events)];
+      return structuredClone(events);
     },
     append(type, data, opts) {
-      log.push(`append:${id === 'parent-1' ? 'parent' : 'child'}:${type}`);
+      log.push(`append:${header.id === 'parent-1' ? 'parent' : 'child'}:${type}`);
       if (typeof this.appendError === 'function' && this.appendError(type, data) === true) {
         throw new Error(`rejected ${type}`);
       }
@@ -75,10 +81,48 @@ function fakeParent(catalogRows, log) {
   return parent;
 }
 
-/** The injected session store. */
-class FakeSessions {
+/** The injected sessionData service: `create` returns caller-owned writable data. */
+class FakeSessionData {
   constructor(log) {
     this.log = log;
+    this.created = [];
+    this.flushed = [];
+    this.closed = [];
+  }
+
+  async create(id, meta) {
+    this.log.push('sessionData:create');
+    const header = fakeHeader(id, meta);
+    const log = this.log;
+    const flushed = this.flushed;
+    const closed = this.closed;
+    const data = {
+      header,
+      snapshotEvents() {
+        return [];
+      },
+      async flush() {
+        log.push('data:flush');
+        flushed.push(id);
+      },
+      async close() {
+        log.push('data:close');
+        closed.push(id);
+      },
+    };
+    this.created.push({ id, meta, header, data });
+    return data;
+  }
+}
+
+/** The injected session store. */
+class FakeSessions {
+  constructor(log, options = {}) {
+    this.log = log;
+    this.prepareError = options.prepareError;
+    this.enterError = options.enterError;
+    this.announceError = options.announceError;
+    this.appendError = options.appendError;
     this.prepared = [];
     this.entered = [];
     this.announced = [];
@@ -86,15 +130,24 @@ class FakeSessions {
     this.flushes = [];
   }
 
-  prepare(id, options) {
+  prepare(data, options) {
     this.log.push('sessions:prepare');
-    const session = makeSession(id, options?.meta, this.log);
-    this.prepared.push({ id, options, session });
+    if (this.prepareError !== undefined) throw this.prepareError;
+    if (typeof data === 'string' || data === null || typeof data !== 'object' || data.header === null || typeof data.header !== 'object' || typeof data.header.id !== 'string') {
+      throw new TypeError('sessions.prepare expects writable SessionData, not a string id');
+    }
+    if (options?.mode !== 'create') {
+      throw new TypeError("sessions.prepare requires { mode: 'create' } for a new session");
+    }
+    const session = makeSession(data.header, undefined, this.log);
+    if (this.appendError !== undefined) session.appendError = this.appendError;
+    this.prepared.push({ id: data.header.id, data, options, session });
     return session;
   }
 
   enter(session) {
     this.log.push('sessions:enter');
+    if (this.enterError !== undefined) throw this.enterError;
     this.entered.push(session);
     return () => {
       this.log.push('sessions:detach');
@@ -104,6 +157,7 @@ class FakeSessions {
 
   announce(session) {
     this.log.push('sessions:announce');
+    if (this.announceError !== undefined) throw this.announceError;
     this.announced.push(session);
   }
 
@@ -113,42 +167,14 @@ class FakeSessions {
   }
 }
 
-/** The injected persistence service. */
-class FakePersistence {
-  constructor(log) {
-    this.log = log;
-    this.created = [];
-    this.appended = [];
-    this.closed = [];
-  }
-
-  async create(header, options) {
-    this.log.push('persistence:create');
-    this.created.push({ header, options });
-    const log = this.log;
-    const appended = this.appended;
-    return {
-      async append(events) {
-        log.push('persistence:append');
-        appended.push(structuredClone(events));
-      },
-      async flush() {},
-      async close() {
-        log.push('persistence:close');
-        appended.push([]);
-      },
-    };
-  }
-}
-
 /**
  * Mount the plugin on a fake context.
- * @param options - `config` overrides.
+ * @param options - `config` overrides and `sessionsOptions` for the fake store.
  */
 function mount(options = {}) {
   const log = [];
-  const sessions = new FakeSessions(log);
-  const persistence = new FakePersistence(log);
+  const sessions = new FakeSessions(log, options.sessionsOptions ?? {});
+  const sessionData = new FakeSessionData(log);
   const warned = [];
   const registered = [];
   const ctx = {
@@ -163,10 +189,10 @@ function mount(options = {}) {
       callback();
     },
     sessions,
-    sessionPersistence: persistence,
+    sessionData,
   };
   apply(ctx, { logDir, ...(options.config ?? {}) });
-  return { ctx, sessions, persistence, warned, registered, log };
+  return { ctx, sessions, sessionData, warned, registered, log };
 }
 
 /** Find one registered tool by name. */
@@ -285,6 +311,14 @@ test('回填：external 行 + ids 指定的 one-shot 行各建一个可点开的
   assert.equal(value.failed, 0);
   assert.equal(mounted.sessions.prepared.length, 3);
   assert.deepEqual(mounted.warned, []);
+  for (const created of mounted.sessionData.created) {
+    assert.deepEqual(created.meta, {
+      cwd: root,
+      parentSession: 'parent-1',
+      origin: 'subagent',
+      delegationDepth: 2,
+    });
+  }
 
   const byLegacy = new Map(value.items.map((item) => [item.legacyChildId, item]));
   for (const [legacyId, label] of [
@@ -380,14 +414,32 @@ test('回填：external 行 + ids 指定的 one-shot 行各建一个可点开的
 
   // Each new child is created, published, and closed (read-only history).
   assert.equal(mounted.sessions.detached.length, 3);
-  assert.equal(mounted.persistence.created.length, 3);
-  assert.equal(mounted.persistence.appended.length, 6, 'one boundary marker and one close per session');
+  assert.equal(mounted.sessionData.created.length, 3);
+  assert.equal(mounted.sessionData.flushed.length, 3);
+  assert.equal(mounted.sessionData.closed.length, 3);
   const position = (needle) => mounted.log.indexOf(needle);
-  assert.ok(position('sessions:enter') < position('append:child:subagent/descriptor'));
+  assert.ok(position('sessionData:create') < position('sessions:prepare'));
+  assert.ok(position('sessions:prepare') < position('data:flush'));
+  assert.ok(position('data:flush') < position('sessions:enter'));
+  assert.ok(position('sessions:enter') < position('sessions:announce'));
+  assert.ok(position('sessions:announce') < position('append:child:subagent/descriptor'));
   assert.ok(position('append:child:turn/end') < position('append:parent:subagent/catalog'));
   assert.ok(position('append:parent:subagent/catalog') < position('sessions:detach'));
   assert.ok(position('sessions:flush:parent-1') < position('sessions:detach'));
-  assert.ok(position('sessions:detach') < position('persistence:close'));
+  assert.ok(position('sessions:detach') < position('data:close'));
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 3);
+  const enterIndexes = mounted.log.flatMap((entry, index) => (entry === 'sessions:enter' ? [index] : []));
+  const detachIndexes = mounted.log.flatMap((entry, index) => (entry === 'sessions:detach' ? [index] : []));
+  assert.equal(enterIndexes.length, 3);
+  assert.equal(detachIndexes.length, 3);
+  for (let index = 0; index < enterIndexes.length; index += 1) {
+    assert.ok(enterIndexes[index] < detachIndexes[index]);
+    assert.equal(
+      mounted.log.slice(enterIndexes[index], detachIndexes[index]).includes('data:flush'),
+      false,
+      'data.flush must never run after entering the store',
+    );
+  }
 });
 
 test('labelPrefix 不影响回填 label：descriptor 与 catalog 保持回填格式', async () => {
@@ -453,7 +505,9 @@ test('dryRun：只报告，不建会话、不写父会话', async () => {
   assert.equal(value.recovered, 0);
   assert.equal(value.failed, 0);
   assert.equal(mounted.sessions.prepared.length, 0);
-  assert.equal(mounted.persistence.created.length, 0);
+  assert.equal(mounted.sessionData.created.length, 0);
+  assert.equal(mounted.sessionData.flushed.length, 0);
+  assert.equal(mounted.sessionData.closed.length, 0);
   assert.equal(parent.events.length, before);
   assert.deepEqual(mounted.warned, []);
   for (const item of value.items) {
@@ -480,6 +534,28 @@ test('单条失败不影响其余：warn 后继续下一条', async () => {
   assert.match(failed.error, /rejected subagent\/catalog/);
   assert.equal(mounted.warned.length, 1);
   assert.match(mounted.warned[0], /could not backfill the legacy delegation/);
+});
+
+test('回填失败清理：announce 抛错 → detach 并关闭数据、不写父 catalog', async () => {
+  const mounted = mount({
+    config: { recoverLegacy: true },
+    sessionsOptions: { announceError: new Error('announce refused') },
+  });
+  const parent = fakeParent([{ childId: TEXT_ID, mode: 'external', label: '旧派活甲' }], mounted.log);
+  const before = parent.events.length;
+
+  const value = await runRecover(mounted, parent);
+
+  assert.equal(value.failed, 1);
+  assert.equal(value.recovered, 0);
+  assert.equal(mounted.sessions.prepared.length, 1);
+  assert.equal(mounted.sessionData.created.length, 1);
+  assert.deepEqual(mounted.sessionData.closed, [mounted.sessionData.created[0].id]);
+  assert.equal(mounted.log.filter((entry) => entry === 'data:close').length, 1);
+  assert.equal(mounted.sessions.detached.length, 1);
+  assert.equal(parent.events.length, before);
+  assert.equal(mounted.log.includes('append:parent:subagent/catalog'), false);
+  assert.ok(mounted.warned.some((line) => /announce refused/.test(line)));
 });
 
 test('参数校验：dryRun 必须是布尔，ids 必须是字符串数组', async () => {

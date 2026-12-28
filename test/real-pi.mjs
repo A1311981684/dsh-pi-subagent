@@ -13,7 +13,7 @@
  * `~/.dsh/pi-delegations.log`.
  *
  * There is no Cordis container in a bare script, so this stand-in context
- * registers the tool and omits `sessions`/`sessionPersistence`. The plugin then
+ * registers the tool and omits `sessions`/`sessionData`. The plugin then
  * degrades the session projection with one `logger.warn` and still returns the
  * delegation result — the script prints both, so the degradation path is
  * exercised as well.

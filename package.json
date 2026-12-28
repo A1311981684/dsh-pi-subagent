@@ -1,6 +1,6 @@
 {
   "name": "dsh-pi-subagent",
-  "version": "0.2.5",
+  "version": "0.3.0",
   "description": "Pi (pi-dev) as a DSH subagent: one pi-dev child process per delegation, projected into an inspectable, durable DSH child session",
   "author": "Asta Zhao",
   "license": "MIT",
@@ -48,7 +48,7 @@
   ],
   "engines": {
     "node": "^22.19.0 || >=24.0.0",
-    "dsh": ">=0.2.2-rc.1"
+    "dsh": ">=0.4.0-rc.1 <0.5.0-0"
   },
   "dsh": {
     "bundle": {
@@ -56,12 +56,12 @@
     },
     "compatibility": {
       "dshReleases": {
-        "0.2.2-rc.1+": "compatible"
+        "0.4.0-rc.1+": "compatible"
       }
     }
   },
   "peerDependencies": {
-    "@deepseek-ai/cordis": "~4.1.0"
+    "@deepseek-ai/cordis": "^4.3.0"
   },
   "scripts": {
     "test": "node --test test/",
